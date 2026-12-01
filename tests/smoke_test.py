@@ -101,6 +101,14 @@ def run_tests(base):
     check("Marcar/desmarcar destacado", s == 200, b)
     s, b = call(base, "POST", f"/api/emails/{eid}/toggle-read")
     check("Alternar leído/no leído", s == 200, b)
+    trash_target = items[-1]["id"] if len(items) > 1 else eid
+    if trash_target != eid:
+        s, b = call(base, "POST", "/api/emails/batch-action", {"email_ids": [trash_target], "action": "trash"})
+        check("Mover correo a papelera", s == 200, b)
+    s, b = call(base, "POST", "/api/emails/empty-folder", {"folder": "TRASH"})
+    check("POST /api/emails/empty-folder (Vaciar papelera)", s == 200 and b.get("success") is True, b)
+    s, b = call(base, "POST", "/api/emails/empty-folder", {"folder": "SPAM"})
+    check("POST /api/emails/empty-folder (Vaciar spam)", s == 200 and b.get("success") is True, b)
 
     print("\n== Etiquetas")
     s, b = call(base, "POST", "/api/labels", {"name": "SmokeTest", "color": "#ff0000"})

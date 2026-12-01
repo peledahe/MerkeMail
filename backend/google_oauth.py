@@ -1566,6 +1566,90 @@ class GoogleOAuthService:
             print(f"Aviso modificando etiquetas en Gmail remoto: {e}")
 
     @classmethod
+    def empty_gmail_folder(cls, account_id: int, folder: str) -> int:
+        """Elimina definitivamente TODOS los correos de SPAM o TRASH en Gmail (no solo los locales)."""
+        folder_upper = (folder or "").strip().upper()
+        if folder_upper not in ("SPAM", "TRASH"):
+            return 0
+        if not cls.is_gmail_api_account(account_id):
+            return 0
+
+        creds = cls.get_valid_credentials(account_id)
+        if not creds:
+            return 0
+        service = build("gmail", "v1", credentials=creds)
+
+        # 1. Recolectar TODOS los IDs de mensajes en la carpeta remota (SPAM o TRASH)
+        all_ids: List[str] = []
+        page_token = None
+        while True:
+            params = {
+                "userId": "me",
+                "labelIds": [folder_upper],
+                "includeSpamTrash": True,
+                "maxResults": 500,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            res = service.users().messages().list(**params).execute()
+            msgs = res.get("messages", []) or []
+            for m in msgs:
+                mid = m.get("id")
+                if mid:
+                    all_ids.append(str(mid))
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+
+        if not all_ids:
+            return 0
+
+        # 2. Registrar todos en deleted_emails y limpiar cualquier remanente local
+        conn = get_db()
+        try:
+            for mid in all_ids:
+                conn.execute(
+                    "INSERT OR REPLACE INTO deleted_emails (account_id, uid, deleted_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                    (account_id, mid)
+                )
+            for i in range(0, len(all_ids), 500):
+                chunk = all_ids[i:i + 500]
+                ph = ",".join("?" for _ in chunk)
+                local_rows = conn.execute(
+                    f"SELECT id FROM emails WHERE account_id = ? AND uid IN ({ph})",
+                    [account_id] + chunk
+                ).fetchall()
+                local_ids = [r["id"] for r in local_rows]
+                if local_ids:
+                    lph = ",".join("?" for _ in local_ids)
+                    conn.execute(f"DELETE FROM email_labels WHERE email_id IN ({lph})", local_ids)
+                    conn.execute(f"DELETE FROM attachments WHERE email_id IN ({lph})", local_ids)
+                    conn.execute(f"DELETE FROM emails WHERE id IN ({lph})", local_ids)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 3. Borrado definitivo masivo en Gmail (batchDelete en bloques de hasta 1000)
+        deleted_remote = 0
+        for i in range(0, len(all_ids), 1000):
+            batch = all_ids[i:i + 1000]
+            try:
+                service.users().messages().batchDelete(userId="me", body={"ids": batch}).execute()
+                deleted_remote += len(batch)
+            except Exception as e:
+                print(f"[Gmail] Aviso batchDelete ({folder_upper}, lote {len(batch)}): {e}")
+                # Fallback individual si batchDelete fallara en algún lote
+                for mid in batch:
+                    try:
+                        service.users().messages().delete(userId="me", id=mid).execute()
+                        deleted_remote += 1
+                    except Exception:
+                        pass
+
+        print(f"[Gmail] Cuenta {account_id}: {deleted_remote}/{len(all_ids)} correos eliminados definitivamente de {folder_upper}")
+        return deleted_remote
+
+    @classmethod
     def _resolve_cids(cls, service, msg_id: str, payload: Dict[str, Any], body_html: str) -> str:
         """Resuelve imágenes inline referenciadas con cid: convirtiéndolas en data URIs base64."""
         if not body_html or "cid:" not in body_html:

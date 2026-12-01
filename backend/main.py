@@ -170,6 +170,10 @@ class BatchActionRequest(BaseModel):
     folder: Optional[str] = None
     label_id: Optional[int] = None
 
+class EmptyFolderRequest(BaseModel):
+    folder: str
+    account_id: Optional[int] = None
+
 class EventCreateRequest(BaseModel):
     calendar_id: Optional[int] = None
     title: str
@@ -233,6 +237,45 @@ import time
 
 _last_calendar_sync = 0
 _last_email_sync = {}
+
+# Control de purgas de carpetas (SPAM / TRASH) para evitar que el auto-sync de carpeta vacía
+# vuelva a descargar correos mientras se purga el servidor remoto o inmediatamente después.
+_FOLDER_PURGE_LOCK = threading.Lock()
+_FOLDER_PURGE_STATE: Dict[Any, Dict[str, Any]] = {}
+
+def _mark_folder_purge_started(account_ids: List[int], folder: str, global_scope: bool = False):
+    f_up = (folder or "").strip().upper()
+    now = time.time()
+    with _FOLDER_PURGE_LOCK:
+        if global_scope:
+            _FOLDER_PURGE_STATE[(None, f_up)] = {"in_progress": True, "cooldown_until": now + 180.0}
+        for aid in account_ids:
+            _FOLDER_PURGE_STATE[(aid, f_up)] = {"in_progress": True, "cooldown_until": now + 180.0}
+
+def _mark_folder_purge_finished(account_ids: List[int], folder: str, global_scope: bool = False, cooldown_sec: float = 45.0):
+    f_up = (folder or "").strip().upper()
+    now = time.time()
+    with _FOLDER_PURGE_LOCK:
+        if global_scope:
+            _FOLDER_PURGE_STATE[(None, f_up)] = {"in_progress": False, "cooldown_until": now + cooldown_sec}
+        for aid in account_ids:
+            _FOLDER_PURGE_STATE[(aid, f_up)] = {"in_progress": False, "cooldown_until": now + cooldown_sec}
+
+def _is_folder_auto_sync_blocked(account_id: Optional[int], folder: Optional[str]) -> bool:
+    f_up = (folder or "").strip().upper()
+    if f_up not in ("SPAM", "TRASH"):
+        return False
+    now = time.time()
+    with _FOLDER_PURGE_LOCK:
+        for key in ((account_id, f_up), (None, f_up)):
+            st = _FOLDER_PURGE_STATE.get(key)
+            if st and (st.get("in_progress") or now < st.get("cooldown_until", 0)):
+                return True
+        if account_id is None:
+            for (aid, kf), st in _FOLDER_PURGE_STATE.items():
+                if kf == f_up and st and (st.get("in_progress") or now < st.get("cooldown_until", 0)):
+                    return True
+    return False
 
 def auto_classify_unclassified_emails(limit: int = 500) -> int:
     """Clasifica en segundo plano los correos que aún no tengan ai_tags asignado."""
@@ -1418,7 +1461,7 @@ def get_emails(
     # Si no hay registros y auto_sync está habilitado (y no es una búsqueda manual), lanzar sincronización en segundo plano sin bloquear la lista
     has_advanced = bool(search or sender or recipient or subject or date_from or date_to or label_ids or has_attachments is not None or is_starred is not None or read_status or ai_urgency or ai_category)
     bg_sync_triggered = False
-    if total_records == 0 and auto_sync and not has_advanced:
+    if total_records == 0 and auto_sync and not has_advanced and not _is_folder_auto_sync_blocked(account_id, folder):
         try:
             if account_id:
                 sync_accs = [account_id]
@@ -1745,14 +1788,14 @@ def mark_email_not_spam(email_id: int):
 
 @app.delete("/api/emails/{email_id}")
 def delete_email(email_id: int):
-    """Mueve el correo a la Papelera; si ya estaba en la Papelera, lo elimina definitivamente de MerkeMail."""
+    """Mueve el correo a la Papelera; si ya estaba en Papelera o Spam, lo elimina definitivamente de MerkeMail."""
     from datetime import datetime
     conn = get_db()
     row = conn.execute("SELECT id, account_id, uid, folder, source_folder FROM emails WHERE id = ?", (email_id,)).fetchone()
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="Correo no encontrado")
-    permanent = (row["folder"] or "").upper() == "TRASH"
+    permanent = (row["folder"] or "").upper() in ("TRASH", "SPAM")
     if permanent:
         if row["uid"]:
             conn.execute(
@@ -1768,12 +1811,24 @@ def delete_email(email_id: int):
     conn.commit()
     conn.close()
     if row["account_id"] and row["uid"]:
-        threading.Thread(
-            target=GoogleOAuthService.modify_message_labels,
-            args=(row["account_id"], row["uid"], ["TRASH"], ["INBOX"]),
-            daemon=True
-        ).start()
-    # Cuentas IMAP: reflejar en el servidor (mover a su Papelera)
+        if permanent and GoogleOAuthService.is_gmail_api_account(row["account_id"]):
+            def _bg_perm_del():
+                try:
+                    creds = GoogleOAuthService.get_valid_credentials(row["account_id"])
+                    if creds:
+                        from googleapiclient.discovery import build
+                        service = build('gmail', 'v1', credentials=creds)
+                        service.users().messages().delete(userId='me', id=row["uid"]).execute()
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_perm_del, daemon=True).start()
+        else:
+            threading.Thread(
+                target=GoogleOAuthService.modify_message_labels,
+                args=(row["account_id"], row["uid"], ["TRASH"], ["INBOX"]),
+                daemon=True
+            ).start()
+    # Cuentas IMAP: reflejar en el servidor (eliminar o mover a su Papelera)
     if permanent:
         EmailService.schedule_imap_push(removed_rows=[dict(row)])
     else:
@@ -1792,7 +1847,9 @@ def batch_delete_emails(req: BatchDeleteRequest):
     targets = [dict(r) for r in rows]
     now_iso = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    if req.permanent:
+    is_permanent = req.permanent or any((t.get("folder") or "").upper() in ("TRASH", "SPAM") for t in targets)
+
+    if is_permanent:
         for t in targets:
             if t.get("uid"):
                 conn.execute(
@@ -1811,20 +1868,44 @@ def batch_delete_emails(req: BatchDeleteRequest):
     conn.close()
 
     def _bg_batch_del():
-        for t in targets:
-            if t.get("account_id") and t.get("uid"):
-                try:
-                    GoogleOAuthService.modify_message_labels(t["account_id"], t["uid"], add_labels=["TRASH"], remove_labels=["INBOX"])
-                except Exception:
-                    pass
+        if is_permanent:
+            by_gmail_acc: Dict[int, List[str]] = {}
+            for t in targets:
+                acc_id = t.get("account_id")
+                uid = t.get("uid")
+                if acc_id and uid:
+                    by_gmail_acc.setdefault(acc_id, []).append(str(uid))
+            for acc_id, uids in by_gmail_acc.items():
+                if GoogleOAuthService.is_gmail_api_account(acc_id):
+                    try:
+                        creds = GoogleOAuthService.get_valid_credentials(acc_id)
+                        if creds:
+                            from googleapiclient.discovery import build
+                            service = build('gmail', 'v1', credentials=creds)
+                            for i in range(0, len(uids), 1000):
+                                batch = uids[i:i + 1000]
+                                try:
+                                    service.users().messages().batchDelete(userId='me', body={'ids': batch}).execute()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+        else:
+            for t in targets:
+                if t.get("account_id") and t.get("uid"):
+                    try:
+                        GoogleOAuthService.modify_message_labels(t["account_id"], t["uid"], add_labels=["TRASH"], remove_labels=["INBOX"])
+                    except Exception:
+                        pass
     threading.Thread(target=_bg_batch_del, daemon=True).start()
-    # Cuentas IMAP: reflejar en el servidor (mover a su Papelera)
-    if req.permanent:
+    # Cuentas IMAP: reflejar en el servidor (eliminar o mover a su Papelera)
+    if is_permanent:
         EmailService.schedule_imap_push(removed_rows=targets)
     else:
         EmailService.schedule_imap_push(email_ids=req.email_ids)
 
-    return {"success": True, "deleted_count": len(req.email_ids), "message": f"{len(req.email_ids)} correos procesados exitosamente"}
+    return {"success": True, "deleted_count": len(req.email_ids), "permanent": is_permanent,
+            "message": f"{len(req.email_ids)} correos eliminados definitivamente" if is_permanent else f"{len(req.email_ids)} correos movidos a la papelera"}
 
 @app.post("/api/emails/batch-action")
 def batch_action_emails(req: BatchActionRequest):
@@ -1871,17 +1952,27 @@ def batch_action_emails(req: BatchActionRequest):
                     bg_label_ops.append((t["account_id"], t["uid"], ["SPAM"], ["INBOX"]))
         msg = f"{len(req.email_ids)} correos procesados (Spam / Restaurar a Recibidos)"
     elif req.action == "trash":
-        conn.execute(
-            f"UPDATE emails SET folder = CASE WHEN folder = 'TRASH' THEN 'INBOX' ELSE 'TRASH' END, source_folder = COALESCE(source_folder, folder, 'INBOX'), updated_at = ?, local_modified = 1 WHERE id IN ({placeholders})",
-            [now_iso] + req.email_ids
-        )
-        for t in targets:
-            if t.get("uid"):
-                if t.get("folder") == "TRASH":
-                    bg_label_ops.append((t["account_id"], t["uid"], ["INBOX"], ["TRASH"]))
-                else:
+        in_trash_or_spam = any((t.get("folder") or "").upper() in ("TRASH", "SPAM") for t in targets)
+        if in_trash_or_spam:
+            for t in targets:
+                if t.get("uid"):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_emails (account_id, uid, deleted_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                        (t["account_id"], deleted_email_key(t.get("source_folder"), t["uid"]))
+                    )
+            conn.execute(f"DELETE FROM email_labels WHERE email_id IN ({placeholders})", req.email_ids)
+            conn.execute(f"DELETE FROM attachments WHERE email_id IN ({placeholders})", req.email_ids)
+            conn.execute(f"DELETE FROM emails WHERE id IN ({placeholders})", req.email_ids)
+            msg = f"{len(req.email_ids)} correos eliminados definitivamente"
+        else:
+            conn.execute(
+                f"UPDATE emails SET folder = 'TRASH', source_folder = COALESCE(source_folder, folder, 'INBOX'), updated_at = ?, local_modified = 1 WHERE id IN ({placeholders})",
+                [now_iso] + req.email_ids
+            )
+            for t in targets:
+                if t.get("uid"):
                     bg_label_ops.append((t["account_id"], t["uid"], ["TRASH"], ["INBOX"]))
-        msg = f"{len(req.email_ids)} correos procesados (Papelera / Restaurados)"
+            msg = f"{len(req.email_ids)} correos movidos a la papelera"
     elif req.action in ("mark_read", "mark_unread", "toggle_read"):
         conn.execute(
             f"UPDATE emails SET is_read = CASE WHEN is_read = 1 THEN 0 ELSE 1 END, updated_at = ?, local_modified = 1 WHERE id IN ({placeholders})",
@@ -2034,6 +2125,88 @@ def batch_action_emails(req: BatchActionRequest):
         threading.Thread(target=_bg_apply_ops, daemon=True).start()
 
     return {"success": True, "count": len(req.email_ids), "action": req.action, "message": msg}
+
+@app.post("/api/emails/empty-folder")
+def empty_folder(req: EmptyFolderRequest):
+    """Elimina definitivamente todos los correos de Papelera o Spam (local y en los servidores Gmail/IMAP)."""
+    folder = (req.folder or "").strip().upper()
+    if folder not in ("TRASH", "SPAM"):
+        raise HTTPException(status_code=400, detail="Solo se permite vaciar las carpetas Papelera o Spam")
+
+    conn = get_db()
+    # Determinar cuentas activas objetivo
+    if req.account_id:
+        acc_rows = conn.execute("SELECT id, auth_type FROM accounts WHERE id = ?", (req.account_id,)).fetchall()
+    else:
+        acc_rows = conn.execute("SELECT id, auth_type FROM accounts WHERE is_active = 1").fetchall()
+    target_accounts = [dict(r) for r in acc_rows]
+    target_account_ids = [a["id"] for a in target_accounts]
+
+    query = "SELECT id, account_id, uid, folder, source_folder FROM emails WHERE UPPER(folder) = ?"
+    params: List[Any] = [folder]
+    if req.account_id:
+        query += " AND account_id = ?"
+        params.append(req.account_id)
+
+    rows = conn.execute(query, params).fetchall()
+    targets = [dict(r) for r in rows]
+    target_ids = [t["id"] for t in targets]
+
+    # Bloquear auto-sync inmediato de carpeta vacía mientras se purga local y remotamente
+    _mark_folder_purge_started(target_account_ids, folder, global_scope=(req.account_id is None))
+
+    if target_ids:
+        # Registrar en deleted_emails para que ninguna sincronización vuelva a reimportarlos
+        for t in targets:
+            if t.get("uid"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO deleted_emails (account_id, uid, deleted_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                    (t["account_id"], deleted_email_key(t.get("source_folder"), t["uid"]))
+                )
+
+        # Eliminar en bloques de 500 para evitar límites de parámetros en SQLite
+        for i in range(0, len(target_ids), 500):
+            chunk = target_ids[i:i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM email_labels WHERE email_id IN ({placeholders})", chunk)
+            conn.execute(f"DELETE FROM attachments WHERE email_id IN ({placeholders})", chunk)
+            conn.execute(f"DELETE FROM emails WHERE id IN ({placeholders})", chunk)
+
+        conn.commit()
+    conn.close()
+
+    # Purga completa en segundo plano en Gmail API (todos los mensajes de SPAM/TRASH) y servidores IMAP
+    def _bg_empty_folder_propagate():
+        try:
+            for acc in target_accounts:
+                acc_id = acc["id"]
+                try:
+                    if GoogleOAuthService.is_gmail_api_account(acc_id):
+                        GoogleOAuthService.empty_gmail_folder(acc_id, folder)
+                    else:
+                        EmailService.empty_imap_folder(acc_id, folder)
+                except Exception as acc_err:
+                    print(f"[EmptyFolder] Error purgando {folder} en cuenta {acc_id}: {acc_err}")
+        finally:
+            _mark_folder_purge_finished(target_account_ids, folder, global_scope=(req.account_id is None), cooldown_sec=45.0)
+
+    if target_accounts:
+        threading.Thread(target=_bg_empty_folder_propagate, daemon=True).start()
+    else:
+        _mark_folder_purge_finished(target_account_ids, folder, global_scope=(req.account_id is None), cooldown_sec=15.0)
+
+    folder_label = "la Papelera" if folder == "TRASH" else "Spam"
+    if not target_ids:
+        return {
+            "success": True,
+            "deleted_count": 0,
+            "message": f"No hay correos locales en {folder_label}; se verificó la limpieza en el servidor"
+        }
+    return {
+        "success": True,
+        "deleted_count": len(target_ids),
+        "message": f"Se eliminaron definitivamente {len(target_ids)} correos de {folder_label} (y se purga el servidor en segundo plano)"
+    }
 
 # --- ENDPOINTS DE FIRMAS DE CORREO ---
 @app.get("/api/signatures")

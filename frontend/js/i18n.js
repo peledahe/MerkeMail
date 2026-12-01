@@ -109,6 +109,8 @@ const I18n = {
 
             // Lista y detalle de correos
             'email.empty_folder': 'No se encontraron correos en esta bandeja',
+            'email.empty_trash': 'Vaciar papelera',
+            'email.empty_spam': 'Eliminar todo',
             'email.no_selection': 'Ningún correo seleccionado',
             'email.select_to_read': 'Selecciona un correo de la lista para leer su contenido',
             'email.reply': 'Responder',
@@ -124,6 +126,7 @@ const I18n = {
             'email.move': 'Mover a carpeta',
             'email.move_to_folder': 'Mover a carpeta',
             'email.move_to_trash': 'Mover a papelera',
+            'email.delete_permanent': 'Eliminar definitivamente',
             'email.archive': 'Archivar correo (quitar de Recibidos)',
             'email.mark_spam': 'Marcar como spam',
             'email.mark_not_spam': 'Marcar como legítimo (mover a Recibidos)',
@@ -280,6 +283,8 @@ const I18n = {
 
             'confirm.title': '¿Confirmar acción?',
             'confirm.dont_ask_again': 'No volver a preguntar',
+            'confirm.cancel_btn': 'Cancelar',
+            'confirm.confirm_btn': 'Confirmar',
 
             'contacts.synced': 'Sincronizado',
             'contacts.manual_creation': 'Creación Manual',
@@ -650,6 +655,8 @@ const I18n = {
 
             // Email List & Detail
             'email.empty_folder': 'No emails found in this folder',
+            'email.empty_trash': 'Empty trash',
+            'email.empty_spam': 'Delete all',
             'email.no_selection': 'No email selected',
             'email.select_to_read': 'Select an email from the list to read its content',
             'email.reply': 'Reply',
@@ -665,6 +672,7 @@ const I18n = {
             'email.move': 'Move to folder',
             'email.move_to_folder': 'Move to folder',
             'email.move_to_trash': 'Move to trash',
+            'email.delete_permanent': 'Delete permanently',
             'email.archive': 'Archive email (remove from Inbox)',
             'email.mark_spam': 'Mark as spam',
             'email.mark_not_spam': 'Mark as not spam (move to Inbox)',
@@ -821,6 +829,8 @@ const I18n = {
 
             'confirm.title': 'Confirm action?',
             'confirm.dont_ask_again': 'Do not ask again',
+            'confirm.cancel_btn': 'Cancel',
+            'confirm.confirm_btn': 'Confirm',
 
             'contacts.synced': 'Synced',
             'contacts.manual_creation': 'Manual Creation',
@@ -1763,6 +1773,13 @@ const I18n = {
         "No volver a preguntar": "Do not ask again",
         "Confirmar": "Confirm",
         "Cancelar": "Cancel",
+        "¿Vaciar toda la papelera?": "Empty entire trash?",
+        "¿Eliminar todos los mensajes de spam?": "Delete all spam messages?",
+        "Vaciar papelera": "Empty trash",
+        "Eliminar todo el spam": "Delete all spam",
+        "Eliminar todo": "Delete all",
+        "¿Eliminar definitivamente?": "Delete permanently?",
+        "Eliminar definitivamente": "Delete permanently",
         "Cerrar": "Close",
         "Guardar Cambios": "Save Changes",
         "Información Completa": "Full Information",
@@ -2224,11 +2241,18 @@ const I18n = {
         });
     },
 
+    hasKey(key) {
+        if (!key) return false;
+        const dict = this.translations[this.currentLang] || this.translations.es;
+        return Boolean((dict && Object.prototype.hasOwnProperty.call(dict, key)) ||
+            (this.translations.es && Object.prototype.hasOwnProperty.call(this.translations.es, key)));
+    },
+
     applyToDom() {
         // 1. Textos directos: data-i18n
         document.querySelectorAll("[data-i18n]").forEach(el => {
             const key = el.getAttribute("data-i18n");
-            if (key) {
+            if (key && this.hasKey(key)) {
                 el.textContent = this.t(key);
             }
         });
@@ -2236,7 +2260,7 @@ const I18n = {
         // 2. Placeholders: data-i18n-placeholder
         document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
             const key = el.getAttribute("data-i18n-placeholder");
-            if (key) {
+            if (key && this.hasKey(key)) {
                 el.placeholder = this.t(key);
             }
         });
@@ -2244,7 +2268,7 @@ const I18n = {
         // 3. Titles / Tooltips: data-i18n-title
         document.querySelectorAll("[data-i18n-title]").forEach(el => {
             const key = el.getAttribute("data-i18n-title");
-            if (key) {
+            if (key && this.hasKey(key)) {
                 const val = this.t(key);
                 el.title = val;
                 if (el.dataset.appTooltip) el.dataset.appTooltip = val;

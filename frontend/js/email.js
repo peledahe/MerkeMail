@@ -2092,6 +2092,8 @@ const EmailManager = {
             return;
         }
 
+        const nextEmailId = this.getNextEmailIdAfter(emailId);
+
         try {
             const res = await fetch('/api/emails/batch-action', {
                 method: 'POST',
@@ -2104,9 +2106,18 @@ const EmailManager = {
             const data = await res.json();
             if (data.success) {
                 UI.showStickyToast('Correo Archivado', 'El correo fue archivado y retirado de la carpeta actual', 'success');
-                await this.loadEmails(false);
+                this.emailDetailCache.delete(emailId);
+                if (nextEmailId) {
+                    this.selectedEmailId = nextEmailId;
+                    const openPromise = this.openEmailDetail(nextEmailId);
+                    await this.loadEmails(false);
+                    await openPromise;
+                } else {
+                    this.selectedEmailId = null;
+                    this.backToList();
+                    await this.loadEmails(false);
+                }
                 await this.updateUnreadCounts();
-                this.backToList();
             } else {
                 UI.showStickyToast('Error', data.detail || 'No se pudo archivar', 'error');
             }
@@ -2117,6 +2128,8 @@ const EmailManager = {
 
     async markSpamCurrentEmail(emailId) {
         const isSpam = (this.currentOpenedEmail && (this.currentOpenedEmail.folder === 'SPAM' || this.currentFolder === 'SPAM'));
+        const nextEmailId = this.getNextEmailIdAfter(emailId);
+
         try {
             const res = await fetch('/api/emails/batch-action', {
                 method: 'POST',
@@ -2133,9 +2146,18 @@ const EmailManager = {
                     ? 'El correo se marcó como legítimo y se restauró a Recibidos' 
                     : 'El correo se marcó como spam y se movió a la carpeta Spam';
                 UI.showStickyToast(title, msg, 'success');
-                await this.loadEmails(false);
+                this.emailDetailCache.delete(emailId);
+                if (nextEmailId) {
+                    this.selectedEmailId = nextEmailId;
+                    const openPromise = this.openEmailDetail(nextEmailId);
+                    await this.loadEmails(false);
+                    await openPromise;
+                } else {
+                    this.selectedEmailId = null;
+                    this.backToList();
+                    await this.loadEmails(false);
+                }
                 await this.updateUnreadCounts();
-                this.backToList();
             } else {
                 UI.showStickyToast('Error', data.detail || 'No se pudo procesar Spam', 'error');
             }
@@ -2219,7 +2241,7 @@ const EmailManager = {
         drop.classList.remove('hidden');
     },
 
-    async loadEmails(showLoading = true) {
+    async loadEmails(showLoading = true, autoSync = true) {
         const listContainer = document.getElementById('emails-split-list');
         if (!listContainer) return;
 
@@ -2230,6 +2252,9 @@ const EmailManager = {
         const params = new URLSearchParams();
         params.append('page', this.currentPage);
         params.append('page_size', this.pageSize);
+        if (autoSync === false) {
+            params.append('auto_sync', 'false');
+        }
 
         if (this.selectedCategory) {
             params.append('ai_category', this.selectedCategory);
@@ -2318,6 +2343,7 @@ const EmailManager = {
             this.updateActiveFiltersBanner();
             this.renderEmailsTable();
             this.renderPagination();
+            this.updateEmptyFolderUI();
             this.triggerAutoCategoryClassification();
             this.updateSystemSyncPill(Object.keys(this.accountErrors).length > 0 ? 'problems' : 'active');
 
@@ -2366,6 +2392,7 @@ const EmailManager = {
 
         if (displayEmails.length === 0) {
             this.resetDetailView();
+            this.updateEmptyFolderUI();
             listContainer.innerHTML = `
                 <div class="py-16 text-center text-slate-400 dark:text-slate-500 text-xs">
                     <svg class="w-8 h-8 stroke-1 opacity-50 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"/></svg>
@@ -2486,6 +2513,7 @@ const EmailManager = {
 
         // Sincronizar estado visual de los checkboxes y barra masiva
         this.updateBatchSelectionUI();
+        this.updateEmptyFolderUI();
 
         // Precarga en segundo plano de los primeros 3 correos para visualización ultrarrápida
         if (this.emails && this.emails.length > 0) {
@@ -2509,6 +2537,41 @@ const EmailManager = {
         }
     },
 
+    getNextEmailIdAfter(targetEmailId, excludedIds = []) {
+        const displayEmails = this.selectedCategory 
+            ? (this.emails || []).filter(e => this.matchesCategory(e, this.selectedCategory))
+            : (this.emails || []);
+        
+        const excludedSet = new Set(
+            (Array.isArray(excludedIds) ? excludedIds : [excludedIds])
+                .map(id => Number(id))
+                .filter(id => !isNaN(id) && id > 0)
+        );
+        if (targetEmailId) excludedSet.add(Number(targetEmailId));
+
+        const currentIndex = displayEmails.findIndex(e => Number(e.id) === Number(targetEmailId));
+        if (currentIndex === -1) {
+            const candidate = displayEmails.find(e => !excludedSet.has(Number(e.id)));
+            return candidate ? candidate.id : null;
+        }
+
+        // 1. Priorizar el correo inmediatamente siguiente hacia abajo en la lista
+        for (let i = currentIndex + 1; i < displayEmails.length; i++) {
+            if (!excludedSet.has(Number(displayEmails[i].id))) {
+                return displayEmails[i].id;
+            }
+        }
+
+        // 2. Si era el último de la lista, seleccionar el anterior hacia arriba
+        for (let i = currentIndex - 1; i >= 0; i--) {
+            if (!excludedSet.has(Number(displayEmails[i].id))) {
+                return displayEmails[i].id;
+            }
+        }
+
+        return null;
+    },
+
     highlightSelectedItem(emailId) {
         document.querySelectorAll('.email-list-item').forEach(el => {
             el.classList.remove('selected');
@@ -2519,6 +2582,8 @@ const EmailManager = {
             current.classList.add('selected');
             const color = current.getAttribute('data-account-color') || '#4f46e5';
             current.style.setProperty('border-left-color', color, 'important');
+            // Mantener el elemento seleccionado visible de manera suave en el scroll del listado
+            current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
         }
     },
 
@@ -2535,6 +2600,80 @@ const EmailManager = {
 
         if (prevBtn) prevBtn.disabled = this.currentPage <= 1;
         if (nextBtn) nextBtn.disabled = this.currentPage >= this.totalPages;
+    },
+
+    updateEmptyFolderUI() {
+        const wrapper = document.getElementById('empty-folder-wrapper');
+        const btnText = document.getElementById('btn-empty-folder-text');
+        if (!wrapper || !btnText) return;
+
+        const folderUpper = (this.currentFolder || '').toUpperCase();
+        const isTrash = folderUpper === 'TRASH' || folderUpper === 'PAPELERA';
+        const isSpam = folderUpper === 'SPAM';
+        const total = (typeof this.totalEmails === 'number') ? this.totalEmails : (this.emails ? this.emails.length : 0);
+
+        if ((isTrash || isSpam) && total > 0) {
+            wrapper.classList.remove('hidden');
+            if (isTrash) {
+                btnText.textContent = window.I18n ? I18n.t('email.empty_trash') : 'Vaciar papelera';
+            } else {
+                btnText.textContent = window.I18n ? I18n.t('email.empty_spam') : 'Eliminar todo';
+            }
+        } else {
+            wrapper.classList.add('hidden');
+        }
+    },
+
+    async confirmEmptyCurrentFolder() {
+        const folderUpper = (this.currentFolder || '').toUpperCase();
+        const isTrash = folderUpper === 'TRASH' || folderUpper === 'PAPELERA';
+        const isSpam = folderUpper === 'SPAM';
+        if (!isTrash && !isSpam) return;
+
+        const total = (typeof this.totalEmails === 'number') ? this.totalEmails : (this.emails ? this.emails.length : 0);
+        const folderName = isTrash ? 'la papelera' : 'la carpeta de spam';
+        const title = isTrash ? '¿Vaciar toda la papelera?' : '¿Eliminar todos los mensajes de spam?';
+        const countText = total > 0 ? ` (${total} correo${total === 1 ? '' : 's'})` : '';
+        const message = isTrash
+            ? `Se eliminarán definitivamente todos los correos de la papelera${countText}. Esta acción es masiva, definitiva y no se puede deshacer.`
+            : `Se eliminarán definitivamente todos los correos de la carpeta de spam${countText}. Esta acción es masiva, definitiva y no se puede deshacer.`;
+        const confirmText = isTrash ? 'Vaciar papelera' : 'Eliminar todo el spam';
+
+        const confirmed = await UI.confirm({
+            title: title,
+            message: message,
+            confirmText: confirmText,
+            isDanger: true
+        });
+        if (!confirmed) return;
+
+        try {
+            UI.showStickyToast('Procesando', `Vaciando ${folderName}...`, 'info', 2000);
+            const targetFolder = isTrash ? 'TRASH' : 'SPAM';
+            const res = await fetch('/api/emails/empty-folder', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    folder: targetFolder,
+                    account_id: this.currentAccountId || null
+                })
+            });
+            const data = await res.json();
+            if (data.success) {
+                const toastTitle = isTrash ? 'Papelera vaciada' : 'Spam eliminado';
+                UI.showStickyToast(toastTitle, data.message || 'Se han eliminado definitivamente todos los correos', 'success');
+                this.selectedBatchIds.clear();
+                this.selectedEmailId = null;
+                this.emailDetailCache.clear();
+                this.resetDetailView();
+                await this.loadEmails(false, false);
+                await this.updateUnreadCounts();
+            } else {
+                UI.showStickyToast('Error', data.detail || 'No se pudo vaciar la carpeta', 'error');
+            }
+        } catch (err) {
+            UI.showStickyToast('Error', err.message || 'Error al vaciar la carpeta', 'error');
+        }
     },
 
     async openEmailDetail(emailId) {
@@ -2719,7 +2858,7 @@ const EmailManager = {
                             </button>
 
                             <!-- 3. Botón Eliminar / Mover a Papelera -->
-                            <button onclick="EmailManager.deleteCurrentEmail(${email.id})" data-i18n-title="email.move_to_trash" class="p-2 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg border border-slate-200 dark:border-slate-800 transition-colors shadow-2xs cursor-pointer" title="${window.I18n ? I18n.t('email.move_to_trash') : 'Mover a papelera'}">
+                            <button onclick="EmailManager.deleteCurrentEmail(${email.id})" data-i18n-title="${['SPAM', 'TRASH', 'PAPELERA'].includes(((email.folder) || this.currentFolder || '').toUpperCase()) ? 'email.delete_permanent' : 'email.move_to_trash'}" class="p-2 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg border border-slate-200 dark:border-slate-800 transition-colors shadow-2xs cursor-pointer" title="${['SPAM', 'TRASH', 'PAPELERA'].includes(((email.folder) || this.currentFolder || '').toUpperCase()) ? 'Eliminar definitivamente' : (window.I18n ? I18n.t('email.move_to_trash') : 'Mover a papelera')}">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
                             </button>
 
@@ -4361,21 +4500,32 @@ const EmailManager = {
     },
 
     async markNotSpam(emailId) {
+        const nextEmailId = (this.currentFolder === 'SPAM') ? this.getNextEmailIdAfter(emailId) : null;
         try {
             const res = await fetch(`/api/emails/${emailId}/not-spam`, { method: 'POST' });
             const data = await res.json();
             if (data.success) {
                 UI.showStickyToast('No es spam', 'El correo ha sido marcado como legítimo y movido a Recibidos', 'success');
+                this.emailDetailCache.delete(emailId);
                 if (this.currentFolder === 'SPAM') {
-                    this.backToList();
-                    this.loadEmails();
+                    if (nextEmailId) {
+                        this.selectedEmailId = nextEmailId;
+                        const openPromise = this.openEmailDetail(nextEmailId);
+                        await this.loadEmails(false);
+                        await openPromise;
+                    } else {
+                        this.selectedEmailId = null;
+                        this.backToList();
+                        await this.loadEmails(false);
+                    }
                 } else {
                     if (this.currentOpenedEmail && this.currentOpenedEmail.id === emailId) {
                         this.currentOpenedEmail.folder = 'INBOX';
                         this.renderEmailDetail(this.currentOpenedEmail);
                     }
-                    this.loadEmails();
+                    await this.loadEmails(false);
                 }
+                if (typeof this.updateUnreadCounts === 'function') this.updateUnreadCounts();
                 if (window.App && App.loadUnreadCounts) {
                     App.loadUnreadCounts();
                 }
@@ -4403,15 +4553,16 @@ const EmailManager = {
     },
 
     async deleteCurrentEmail(emailId) {
-        // Si el correo ya está en la Papelera, la acción lo elimina definitivamente de Senda
+        // En Papelera y Spam la eliminación es definitiva; en las demás carpetas mueve a papelera
         const opened = (this.currentOpenedEmail && this.currentOpenedEmail.id === emailId) ? this.currentOpenedEmail : null;
-        const inTrash = ((opened && opened.folder) || '').toUpperCase() === 'TRASH';
+        const curFolder = (this.currentFolder || (opened && opened.folder) || '').toUpperCase();
+        const inTrashOrSpam = ['TRASH', 'PAPELERA', 'SPAM'].includes(curFolder);
 
-        if (inTrash) {
-            // La eliminación definitiva de papelera siempre solicita confirmación por seguridad
+        if (inTrashOrSpam) {
+            // La eliminación definitiva en papelera o spam siempre solicita confirmación por seguridad
             const confirmed = await UI.confirm({
                 title: '¿Eliminar definitivamente?',
-                message: 'El correo se eliminará de Senda. Esta acción no se puede deshacer.',
+                message: 'El correo se eliminará de Senda definitivamente. Esta acción no se puede deshacer.',
                 confirmText: 'Eliminar definitivamente',
                 isDanger: true
             });
@@ -4434,13 +4585,24 @@ const EmailManager = {
             if (!confirmed) return;
         }
 
+        const nextEmailId = this.getNextEmailIdAfter(emailId);
+
         try {
             const res = await fetch(`/api/emails/${emailId}`, { method: 'DELETE' });
             if (res.ok) {
                 const data = await res.json().catch(() => ({}));
                 UI.showStickyToast('Correo Eliminado', data.permanent ? 'El correo fue eliminado definitivamente' : 'El correo ha sido enviado a la papelera', 'success');
-                this.backToList();
-                this.loadEmails();
+                this.emailDetailCache.delete(emailId);
+                if (nextEmailId) {
+                    this.selectedEmailId = nextEmailId;
+                    const openPromise = this.openEmailDetail(nextEmailId);
+                    await this.loadEmails(false);
+                    await openPromise;
+                } else {
+                    this.selectedEmailId = null;
+                    this.backToList();
+                    await this.loadEmails(false);
+                }
                 if (typeof this.updateUnreadCounts === 'function') this.updateUnreadCounts();
             }
         } catch (e) {
@@ -4638,10 +4800,21 @@ const EmailManager = {
         }
 
         // Ocultar botón de archivar masivo en Papelera, Spam, Borradores y en "Todos" (ALL)
+        // y ocultar botón de marcar spam en la propia carpeta Spam
         // (se usa una clase en el contenedor porque las reglas responsivas de app.css usan !important)
         const listContainer = document.getElementById('email-list-container');
+        const folderUpper = (this.currentFolder || '').toUpperCase();
+        const inTrashOrSpam = ['TRASH', 'PAPELERA', 'SPAM'].includes(folderUpper);
         if (listContainer) {
             listContainer.classList.toggle('batch-archive-disabled', !this.canBatchArchiveInCurrentFolder());
+            listContainer.classList.toggle('batch-spam-disabled', folderUpper === 'SPAM');
+        }
+
+        const btnBatchDelete = document.getElementById('btn-batch-delete');
+        if (btnBatchDelete) {
+            btnBatchDelete.title = inTrashOrSpam 
+                ? 'Eliminar definitivamente' 
+                : (window.I18n ? I18n.t('batch.delete') : 'Mover a papelera');
         }
 
         // Si el menú flotante de mover está visible en modo selección masiva, actualizar cantidad y opciones reactivamente
@@ -5041,19 +5214,47 @@ const EmailManager = {
             if (data.success) {
                 UI.showStickyToast('Correo movido', data.message || `Movido a ${this.getFolderDisplayName(targetFolder)}`, 'success');
                 if (source === 'batch') {
+                    const wasSelectedMoved = this.selectedEmailId && emailIds.map(Number).includes(Number(this.selectedEmailId));
+                    const curF = (this.currentFolder || 'INBOX').toUpperCase();
+                    const leavesCurrentView = curF !== 'ALL' && curF !== targetFolder;
+                    emailIds.forEach(id => this.emailDetailCache.delete(Number(id)));
                     this.clearSelection();
+                    if (wasSelectedMoved && leavesCurrentView) {
+                        const nextEmailId = this.getNextEmailIdAfter(this.selectedEmailId, emailIds);
+                        if (nextEmailId) {
+                            this.selectedEmailId = nextEmailId;
+                            const openPromise = this.openEmailDetail(nextEmailId);
+                            await this.loadEmails(false);
+                            await openPromise;
+                        } else {
+                            this.selectedEmailId = null;
+                            this.backToList();
+                            await this.loadEmails(false);
+                        }
+                    } else {
+                        await this.loadEmails(false);
+                    }
                 } else if (this.currentOpenedEmail && this.currentOpenedEmail.id === emailIds[0]) {
                     this.currentOpenedEmail.folder = targetFolder;
                     this.emailDetailCache.delete(emailIds[0]);
                     const curF = (this.currentFolder || 'INBOX').toUpperCase();
                     if (curF !== 'ALL' && curF !== targetFolder && targetFolder !== 'INBOX') {
-                        this.selectedEmailId = null;
-                        this.backToList();
+                        const nextEmailId = this.getNextEmailIdAfter(emailIds[0]);
+                        if (nextEmailId) {
+                            this.selectedEmailId = nextEmailId;
+                            const openPromise = this.openEmailDetail(nextEmailId);
+                            await this.loadEmails(false);
+                            await openPromise;
+                        } else {
+                            this.selectedEmailId = null;
+                            this.backToList();
+                            await this.loadEmails(false);
+                        }
                     } else {
                         await this.openEmailDetail(emailIds[0]);
+                        await this.loadEmails(false);
                     }
                 }
-                await this.loadEmails(false);
                 await this.updateUnreadCounts();
             } else {
                 UI.showStickyToast('Error', data.detail || 'No se pudo mover el correo', 'error');
@@ -5067,10 +5268,26 @@ const EmailManager = {
         const ids = this.getSelectedEmailIds();
         if (ids.length === 0) return;
 
-        if (!this.skipDeleteConfirm) {
+        const folderUpper = (this.currentFolder || '').toUpperCase();
+        const inTrashOrSpam = ['TRASH', 'PAPELERA', 'SPAM'].includes(folderUpper);
+
+        if (inTrashOrSpam) {
+            // En Papelera y Spam la eliminación es definitiva (siempre requiere confirmación)
             const confirmed = await UI.confirm({
-                title: `¿Eliminar ${ids.length} correos?`,
-                message: `Los ${ids.length} correos seleccionados se moverán a la papelera.`,
+                title: ids.length === 1 ? '¿Eliminar definitivamente?' : `¿Eliminar definitivamente ${ids.length} correos?`,
+                message: ids.length === 1
+                    ? 'El correo seleccionado se eliminará de Senda definitivamente. Esta acción no se puede deshacer.'
+                    : `Los ${ids.length} correos seleccionados se eliminarán de Senda definitivamente. Esta acción no se puede deshacer.`,
+                confirmText: 'Eliminar definitivamente',
+                isDanger: true
+            });
+            if (!confirmed) return;
+        } else if (!this.skipDeleteConfirm) {
+            const confirmed = await UI.confirm({
+                title: ids.length === 1 ? '¿Mover a la papelera?' : `¿Eliminar ${ids.length} correos?`,
+                message: ids.length === 1
+                    ? 'El correo seleccionado se moverá a la papelera.'
+                    : `Los ${ids.length} correos seleccionados se moverán a la papelera.`,
                 confirmText: 'Mover a papelera',
                 isDanger: true,
                 showDontAskAgain: true,
@@ -5085,18 +5302,37 @@ const EmailManager = {
         }
 
         try {
-            const res = await fetch('/api/emails/batch-action', {
+            const endpoint = inTrashOrSpam ? '/api/emails/batch-delete' : '/api/emails/batch-action';
+            const payload = inTrashOrSpam
+                ? { email_ids: ids, permanent: true }
+                : { email_ids: ids, action: 'trash' };
+            const res = await fetch(endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email_ids: ids, action: 'trash' })
+                body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (data.success) {
-                UI.showStickyToast('Correos a Papelera', `${ids.length} correos enviados a papelera`, 'success');
-                this.selectedEmailId = null;
-                // Deseleccionar todo inmediatamente al aplicar una acción
+                const toastTitle = inTrashOrSpam ? 'Correos Eliminados' : 'Correos a Papelera';
+                const toastMsg = inTrashOrSpam 
+                    ? `${ids.length} correo${ids.length === 1 ? '' : 's'} eliminado${ids.length === 1 ? '' : 's'} definitivamente`
+                    : `${ids.length} correo${ids.length === 1 ? '' : 's'} enviado${ids.length === 1 ? '' : 's'} a la papelera`;
+                UI.showStickyToast(toastTitle, toastMsg, 'success');
+                const wasSelectedDeleted = this.selectedEmailId && ids.map(Number).includes(Number(this.selectedEmailId));
+                const nextEmailId = wasSelectedDeleted ? this.getNextEmailIdAfter(this.selectedEmailId, ids) : this.selectedEmailId;
+                ids.forEach(id => this.emailDetailCache.delete(Number(id)));
                 this.clearSelection();
-                await this.loadEmails();
+                if (nextEmailId) {
+                    this.selectedEmailId = nextEmailId;
+                    const openPromise = this.openEmailDetail(nextEmailId);
+                    await this.loadEmails(false);
+                    await openPromise;
+                } else {
+                    this.selectedEmailId = null;
+                    this.backToList();
+                    await this.loadEmails(false);
+                }
+                if (typeof this.updateUnreadCounts === 'function') this.updateUnreadCounts();
             }
         } catch (e) {
             UI.showStickyToast('Error al eliminar', e.message, 'error');

@@ -416,10 +416,17 @@ def _push_pending_moves(conn, account_id: int, mover: "_ImapMover", only_ids: Op
 
 
 def _trash_removed_on_server(conn, account_id: int, mover: "_ImapMover", removed: List[Tuple[str, str]]) -> int:
-    """Correos eliminados definitivamente en Senda: en el servidor se mueven a la Papelera (no se destruyen)."""
+    r"""Correos eliminados definitivamente en Senda:
+    - Si provienen de TRASH o SPAM, se borran definitivamente en IMAP (\Deleted + EXPUNGE).
+    - Si provienen de otra carpeta, se mueven a la Papelera del servidor."""
     moved = 0
+    to_expunge: Dict[str, List[str]] = {}
     for source, uid in removed:
-        if not source or mover.key_of(source) == "TRASH":
+        if not source:
+            continue
+        src_key = mover.key_of(source)
+        if src_key in ("TRASH", "SPAM"):
+            to_expunge.setdefault(source, []).append(str(uid))
             continue
         try:
             dest = mover.target("TRASH")
@@ -434,6 +441,18 @@ def _trash_removed_on_server(conn, account_id: int, mover: "_ImapMover", removed
             if new_uid:  # que la sincronización de la Papelera no lo vuelva a descargar
                 conn.execute("INSERT OR REPLACE INTO deleted_emails (account_id, uid, deleted_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
                              (account_id, deleted_email_key(dest, new_uid)))
+
+    for source, uids in to_expunge.items():
+        try:
+            mover._select_rw(source)
+            for i in range(0, len(uids), 200):
+                uid_set = ",".join(uids[i:i + 200])
+                mover.mail.uid("store", uid_set, "+FLAGS", r"(\Deleted)")
+            mover.mail.expunge()
+            moved += len(uids)
+        except Exception as e:
+            print(f"[IMAP] Aviso eliminando definitivamente en {source}: {e}")
+
     conn.commit()
     return moved
 
@@ -552,6 +571,59 @@ class EmailService:
                 return {"success": True, **res}
             except Exception as e:
                 return {"success": False, "error": str(e)}
+            finally:
+                if mail is not None:
+                    try:
+                        mail.logout()
+                    except Exception:
+                        pass
+                conn.close()
+
+    @classmethod
+    def empty_imap_folder(cls, account_id: int, folder: str) -> int:
+        """Elimina definitivamente TODOS los mensajes de la carpeta SPAM o TRASH en el servidor IMAP."""
+        folder_upper = (folder or "").strip().upper()
+        if folder_upper not in ("SPAM", "TRASH"):
+            return 0
+        account = cls.get_account(account_id)
+        if not account or account.get("auth_type") == "oauth2" or not account.get("imap_host"):
+            return 0
+
+        with _account_lock(account_id):
+            conn = get_db()
+            mail = None
+            deleted_count = 0
+            try:
+                mail = _imap_connect(account)
+                mover = _ImapMover(mail)
+                remote_folder = mover.target(folder_upper)
+                if not remote_folder:
+                    return 0
+                mover._select_rw(remote_folder)
+                status, search_data = mail.uid("search", None, "ALL")
+                if status != "OK" or not search_data or not search_data[0]:
+                    return 0
+                uids = [u.decode("utf-8", errors="ignore") if isinstance(u, bytes) else str(u) for u in search_data[0].split() if u]
+                if not uids:
+                    return 0
+
+                for uid in uids:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_emails (account_id, uid, deleted_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                        (account_id, deleted_email_key(remote_folder, uid))
+                    )
+                conn.commit()
+
+                for i in range(0, len(uids), 200):
+                    uid_set = ",".join(uids[i:i + 200])
+                    mail.uid("store", uid_set, "+FLAGS", r"(\Deleted)")
+                mail.expunge()
+                deleted_count = len(uids)
+                print(f"[IMAP] Cuenta {account_id}: {deleted_count} correos eliminados definitivamente de {remote_folder}")
+                return deleted_count
+            except Exception as e:
+                print(f"[IMAP] Error vaciando {folder_upper} en cuenta {account_id}: {e}")
+                return deleted_count
             finally:
                 if mail is not None:
                     try:

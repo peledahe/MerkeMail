@@ -518,6 +518,12 @@ body.window-resizing #email-detail-container {
     display: none !important;
 }
 
+/* 6. En la carpeta Spam, ocultar el botón de marcar como spam (ya está en spam) */
+#email-list-container.batch-spam-disabled #btn-batch-spam,
+#email-list-container.batch-spam-disabled #batch-more-item-spam {
+    display: none !important;
+}
+
 /* Botones de carpetas y etiquetas activas */
 .active-folder {
     font-weight: 700 !important;
